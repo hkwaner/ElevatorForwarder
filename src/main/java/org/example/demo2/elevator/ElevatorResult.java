@@ -155,6 +155,17 @@ public class ElevatorResult implements Serializable {
      * 原始对象不受影响(latestReceived等仍读真实值)。
      */
     public ElevatorResult asMovingOverride() {
+        return asMovingOverride("运动中(重试恢复)");
+    }
+
+    /**
+     * 创建一个"运动中"覆盖副本,正常状态下显示指定文案。
+     * 方向校准期间广播用,防止机器人在起点层平层时误进出电梯。
+     * 原始对象不受影响(latestReceived等仍读真实值)。
+     *
+     * @param statusText 电梯状态正常时显示的文案
+     */
+    public ElevatorResult asMovingOverride(String statusText) {
         ElevatorResult copy = new ElevatorResult();
         copy.originalData = this.originalData;
         copy.receiveTimeNano = this.receiveTimeNano;
@@ -165,7 +176,7 @@ public class ElevatorResult implements Serializable {
         copy.isMovingDown = this.isMovingDown;
         copy.isMoving = true;
         copy.isElevatorNormal = this.isElevatorNormal;
-        copy.status = this.isElevatorNormal ? "运动中(重试恢复)" : this.status;
+        copy.status = this.isElevatorNormal ? statusText : this.status;
         copy.isOccupiedError = this.isOccupiedError;
         copy.isOccupiedSuccess = this.isOccupiedSuccess;
         copy.occupiedUser = this.occupiedUser;
