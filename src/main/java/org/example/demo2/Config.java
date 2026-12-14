@@ -11,7 +11,7 @@ import java.util.List;
  */
 public class Config {
     //程序版本号,发布时同步更新;启动时打印(见 MainServer.start)
-    public static final String APP_VERSION = "1.0.1-build-20260923-1056";
+    public static final String APP_VERSION = "1.0.1-build-20261214-1850";
 
     //==========================================================================
     // 现场/环境配置 —— 每个现场对应整套配置(梯IP+可用楼层+MQTT+平台报警)。
