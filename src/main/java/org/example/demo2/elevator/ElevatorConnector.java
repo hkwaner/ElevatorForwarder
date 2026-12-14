@@ -41,14 +41,8 @@ public class ElevatorConnector {
     // 数据接收超时阈值（秒），超过此时间没收到数据则认为连接异常
     private static final int DATA_RECEIVE_TIMEOUT_SECONDS = 10;
 
-    // 当前目标楼层(选层时记录,到达后清零),用于卡住检测
+    // 当前目标楼层(当前执行段,选层时记录,到达后清零),用于卡住检测
     private volatile int targetFloor = 0;
-
-    // 重试锁:重试期间拦截机器人对原始目标楼层的自动重发,避免覆盖中转楼层指令
-    private volatile boolean retryLocked = false;
-    private volatile int retryOriginalTargetFloor = 0;
-    // 外部选层覆盖标志:重试期间外部setSelectFloor被调用时置位,重试逻辑每帧检查并放弃
-    private volatile boolean externalFloorOverride = false;
 
     private ElevatorConnector() {
 
@@ -181,68 +175,37 @@ public class ElevatorConnector {
      */
     private void resetOccupyTracking() {
         targetFloor = 0;
+        ElevatorResultHandler.getInstance().resetRouteAndRetry("就地模式");
     }
 
     /**
      * 外部选层(机器人/平台通过MQTT调用)。
-     * 重试进行中时,拦截对原始目标楼层的重发(机器人每3秒自动重发),
-     * 避免覆盖中转楼层指令导致电梯跑错楼层。
-     * 返回true让机器人认为指令已接受,继续等待即可。
+     * 统一交给 ElevatorResultHandler 的方向校准任务处理:
+     * 同一目标重复选层只重发当前执行段(机器人每3秒自动重发),
+     * 不同目标会终止旧任务并按新目标重新计算起点层。
      */
     public boolean setSelectFloor(int floor) {
         if (!isConnected()) return false;
-        if (retryLocked && floor == retryOriginalTargetFloor) {
-            log.info("[电梯] 重试进行中,忽略原始目标楼层重发:{}", floor);
-            return true;
-        }
-        // 重试期间收到外部新指令(非重发),标记让重试逻辑放弃
-        if (retryLocked) {
-            externalFloorOverride = true;
-            log.info("[电梯] 重试进行中,外部新选层指令:{},标记放弃重试", floor);
-        }
-        doSendSelectFloor(floor);
-        return true;
+        return ElevatorResultHandler.getInstance().onExternalSelectFloor(floor);
     }
 
     /**
-     * 重试内部选层(绕过重试锁),仅供 ElevatorResultHandler 重试逻辑调用。
+     * 内部选层(绕过外部选层拦截),供方向校准/重试逻辑调用。
      */
     public boolean setSelectFloorForRetry(int floor) {
-        if (!isConnected()) return false;
-        doSendSelectFloor(floor);
-        return true;
+        return isConnected() && doSendSelectFloor(floor);
     }
 
-    /**
-     * 检查并清除外部选层覆盖标志。
-     * 重试逻辑每帧调用:如果外部setSelectFloor在重试期间被调用过,返回true让重试放弃。
-     */
-    public boolean consumeExternalFloorOverride() {
-        if (externalFloorOverride) {
-            externalFloorOverride = false;
-            return true;
-        }
-        return false;
-    }
-
-    private void doSendSelectFloor(int floor) {
+    private boolean doSendSelectFloor(int floor) {
+        Channel channel = clientChannel;
+        if (channel == null || !channel.isActive()) return false;
         targetFloor = floor;
         byte floorByte = (byte) (floor & 0xFF);
         ElevatorCommand command = ElevatorCommand.buildToElevatorMsg(floorByte, (byte) 0x12, (byte) 0x00);
         log.info("setSelectFloor 发送指令 floor:{} command:{}", floor, command);
         ByteBuf buffer = Unpooled.wrappedBuffer(command.getBytes());
-        clientChannel.writeAndFlush(buffer);
-    }
-
-    /**
-     * 设置/解除重试锁。
-     * 重试开始时锁定,拦截机器人对原始目标楼层的重发;重试结束(成功或放弃)时解锁。
-     */
-    public void setRetryLocked(boolean locked, int originalTargetFloor) {
-        this.retryLocked = locked;
-        this.retryOriginalTargetFloor = originalTargetFloor;
-        this.externalFloorOverride = false; // 锁定/解锁时清除,避免残留
-        log.info("[电梯] 重试锁:{}, 原始目标楼层:{}", locked ? "锁定" : "解锁", originalTargetFloor);
+        channel.writeAndFlush(buffer);
+        return true;
     }
 
     public int getTargetFloor() {
@@ -274,6 +237,8 @@ public class ElevatorConnector {
             clientChannel = ctx.channel();
             lastReceiveTimeMs = System.currentTimeMillis();
             log.info("[电梯] 5G CPE已连接: {}", ctx.channel().remoteAddress());
+            // 新连接建立时清空可能残留的方向校准/重试任务,避免向旧目标发指令
+            ElevatorResultHandler.getInstance().resetRouteAndRetry("电梯连接建立");
             // DTU/5G CPE 连上后立即申请物理独占,保证从建立连接起就持梯(就地模式内部会跳过)
             sendOccupyCommand();
             super.channelActive(ctx);
@@ -338,6 +303,8 @@ public class ElevatorConnector {
             if (clientChannel == ctx.channel()) {
                 clientChannel = null;
             }
+            // 断线后清空方向校准/重试任务,避免重连后残留旧目标乱发指令
+            ElevatorResultHandler.getInstance().resetRouteAndRetry("电梯连接断开");
             // 服务端模式：不主动重连，等待5G CPE自行重连
             super.channelInactive(ctx);
         }

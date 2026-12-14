@@ -53,7 +53,7 @@ public class ElevatorResultHandler {
     /** 上一帧是否运动中,用于电梯从静止启动时重置卡住计时 */
     private volatile boolean lastMoving = false;
     /** 重试状态 */
-    private enum RetryState { NORMAL, RETRY_MOVING, RETRY_RETURNING }
+    private enum RetryState { NORMAL, RETRY_MOVING, RETRY_TO_APPROACH, RETRY_RETURNING }
     private volatile RetryState retryState = RetryState.NORMAL;
     /** 重试中转楼层 */
     private volatile int retryFloorValue = 0;
@@ -65,6 +65,28 @@ public class ElevatorResultHandler {
     private volatile int retryAttemptCount = 0;
     /** 上次尝试过的中转楼层(重试时排除,避免重复选同一层) */
     private volatile int lastTriedRetryFloor = 0;
+    /** 重试返回目标前是否先回方向校准起点层 */
+    private volatile boolean retryViaApproach = false;
+    /** 重试返回目标前要经过的起点层(0=不经过) */
+    private volatile int retryApproachFloor = 0;
+    /** 已上报卡住报警,等待最终到达目标层后上报恢复报警 */
+    private volatile boolean stuckAlarmPending = false;
+
+    // ==================== 方向校准(固定起点层) ====================
+    /** 方向校准任务阶段 */
+    private enum RoutePhase { NONE, TO_APPROACH, TO_TARGET }
+    /** 方向校准/重试状态锁:MQTT线程发起选层与电梯帧处理线程共用 */
+    private final Object routeLock = new Object();
+    /** 当前方向校准任务阶段 */
+    private volatile RoutePhase routePhase = RoutePhase.NONE;
+    /** 方向校准任务的最终目标楼层(0=无任务) */
+    private volatile int routeTargetFloor = 0;
+    /** 方向校准任务的起点楼层(先去这里,再去目标层) */
+    private volatile int routeApproachFloor = 0;
+    /** 方向校准任务启动时间(纳秒),用于丢弃任务启动前收到的旧帧 */
+    private volatile long routeStartTimeNano = 0;
+    /** 重复选层日志上次打印时间(ms),相同内容限流10秒 */
+    private long lastRepeatSelectLogMs = 0;
 
     private ElevatorResultHandler() {
     }
@@ -143,10 +165,12 @@ public class ElevatorResultHandler {
             ElevatorResult result = pending;
             pending = null;
 
-            // 重试期间:广播运动状态覆盖,防止机器人在中转楼层平层时误进出
-            // 重试成功帧到达时 retryState 已被 handleRetry 重置为 NORMAL,不会覆盖,机器人能正常看到到达
+            // 重试/方向校准期间:广播运动状态覆盖,防止机器人在起点层或中转楼层平层时误进出
+            // 到达目标层时状态已在本帧处理中清零,不会覆盖,机器人能正常看到到达
             if (retryState != RetryState.NORMAL) {
                 result = result.asMovingOverride();
+            } else if (routePhase != RoutePhase.NONE) {
+                result = result.asMovingOverride("运动中(方向校准)");
             }
 
             lastBroadcastMs = System.currentTimeMillis();
@@ -160,86 +184,113 @@ public class ElevatorResultHandler {
      * 检测电梯卡住并自动跨楼层重试。
      * 电梯运动中且不在平层时,如果楼层长时间未变化,发送跨楼层指令打破卡死,
      * 到达中转楼层后再重新发送原始目标楼层。
+     * <p>
+     * 同时驱动方向校准任务:到达起点层后发目标层,到达目标层后结束任务。
      */
     private void handleStuckDetection(ElevatorResult result) {
-        // 就地模式:程序不可用,不主动干预电梯,禁止卡住自动重试/跨层(避免干扰现场人工操作)
+        // 就地模式:程序不可用,不主动干预电梯,禁止卡住自动重试/方向校准(避免干扰现场人工操作)
         if (LogicHandler.getInstance().isLocal()) {
-            return;
-        }
-        int rawFloor = result.getRawFloor();
-        int target = ElevatorConnector.getInstance().getTargetFloor();
-
-        // 跟踪楼层变化
-        if (rawFloor != lastRawFloor) {
-            lastRawFloor = rawFloor;
-            lastFloorChangeMs = System.currentTimeMillis();
-        }
-
-        // 电梯从静止转为运动时,重置卡住计时
-        // (避免电梯长时间停在某层后启动时,因 lastFloorChangeMs 过期而误判卡住)
-        if (!lastMoving && result.isMoving()) {
-            lastFloorChangeMs = System.currentTimeMillis();
-        }
-        lastMoving = result.isMoving();
-
-        // 重试流程中:交给重试状态机处理
-        if (retryState != RetryState.NORMAL) {
-            handleRetry(result, target);
+            synchronized (routeLock) {
+                if (retryState != RetryState.NORMAL || routePhase != RoutePhase.NONE) {
+                    log.info("[方向校准] 就地模式,终止任务(目标{}层,阶段{})", routeTargetFloor, routePhase);
+                    resetRetryStateLocked();
+                    resetRouteLocked();
+                    stuckAlarmPending = false;
+                }
+            }
             return;
         }
 
-        // 目标到达:清零目标
-        if (target > 0 && result.isLeveling() && result.getFloor() == target) {
-            ElevatorConnector.getInstance().clearTargetFloor();
-            return;
-        }
+        synchronized (routeLock) {
+            int rawFloor = result.getRawFloor();
+            int target = ElevatorConnector.getInstance().getTargetFloor();
 
-        // 只在运动中 + 不在平层 + 有目标楼层时检测
-        if (target <= 0 || !result.isMoving() || result.isLeveling()) {
-            return;
-        }
+            // 跟踪楼层变化
+            if (rawFloor != lastRawFloor) {
+                lastRawFloor = rawFloor;
+                lastFloorChangeMs = System.currentTimeMillis();
+            }
 
-        // 检测卡住:楼层长时间未变
-        long stuckDuration = System.currentTimeMillis() - lastFloorChangeMs;
-        if (stuckDuration > STUCK_THRESHOLD_MS) {
-            int retryFloor = pickRetryFloor(rawFloor, target);
-            log.warn("[电梯卡住检测] 楼层{}已{}秒未变化,运动中未平层,跨楼层重试:卡住楼层{}→中转{}→目标{}",
-                    rawFloor, stuckDuration / 1000, rawFloor, retryFloor, target);
-            retryTargetFloor = target;
-            retryFloorValue = retryFloor;
-            retryStartTime = System.currentTimeMillis();
-            lastFloorChangeMs = System.currentTimeMillis();
-            retryAttemptCount = 1;
-            lastTriedRetryFloor = 0;
-            retryState = RetryState.RETRY_MOVING;
-            // 锁定重试:拦截机器人对原始目标楼层的自动重发,防止覆盖中转楼层指令
-            ElevatorConnector.getInstance().setRetryLocked(true, target);
-            ElevatorConnector.getInstance().setSelectFloorForRetry(retryFloor);
-            // 电梯卡住报警(自动重试前,HTTP上报平台):完整自定义内容
-            ElevatorAlarmReporter.report(ElevatorAlarmType.STUCK,
-                    "检测到电梯卡在" + rawFloor + "层,目标" + target + "层,正在自动处理");
+            // 电梯从静止转为运动时,重置卡住计时
+            // (避免电梯长时间停在某层后启动时,因 lastFloorChangeMs 过期而误判卡住)
+            if (!lastMoving && result.isMoving()) {
+                lastFloorChangeMs = System.currentTimeMillis();
+            }
+            lastMoving = result.isMoving();
+
+            // 重试流程中:交给重试状态机处理
+            if (retryState != RetryState.NORMAL) {
+                handleRetry(result, target);
+                if (retryState != RetryState.NORMAL) {
+                    return;
+                }
+                // 重试在本帧结束:继续处理方向校准任务(可能马上要发目标层)
+                target = ElevatorConnector.getInstance().getTargetFloor();
+            }
+
+            // 方向校准:先处理起点层到达/目标层到达
+            if (routePhase != RoutePhase.NONE) {
+                handleRouteFrameLocked(result);
+                if (routePhase == RoutePhase.NONE) {
+                    return;
+                }
+                // 起点层到达时目标段可能已切换,重新取当前段目标
+                target = ElevatorConnector.getInstance().getTargetFloor();
+            } else if (target > 0 && result.isLeveling() && result.getFloor() == target) {
+                // 无方向校准任务时的旧逻辑:目标到达清零
+                ElevatorConnector.getInstance().clearTargetFloor();
+                return;
+            }
+
+            // 只在运动中 + 不在平层 + 有目标楼层时检测
+            if (target <= 0 || !result.isMoving() || result.isLeveling()) {
+                return;
+            }
+
+            // 检测卡住:楼层长时间未变
+            long stuckDuration = System.currentTimeMillis() - lastFloorChangeMs;
+            if (stuckDuration > STUCK_THRESHOLD_MS) {
+                int retryFloor = pickRetryFloor(rawFloor, target);
+                log.warn("[电梯卡住检测] 楼层{}已{}秒未变化,运动中未平层,跨楼层重试:卡住楼层{}→中转{}→目标{}",
+                        rawFloor, stuckDuration / 1000, rawFloor, retryFloor, target);
+                retryTargetFloor = target;
+                retryFloorValue = retryFloor;
+                // 卡在前往目标层的最后一段时,重试返回也要先经过方向校准起点层
+                retryViaApproach = routePhase == RoutePhase.TO_TARGET
+                        && routeTargetFloor == target && routeApproachFloor > 0;
+                retryApproachFloor = retryViaApproach ? routeApproachFloor : 0;
+                retryStartTime = System.currentTimeMillis();
+                lastFloorChangeMs = System.currentTimeMillis();
+                retryAttemptCount = 1;
+                lastTriedRetryFloor = 0;
+                retryState = RetryState.RETRY_MOVING;
+                ElevatorConnector.getInstance().setSelectFloorForRetry(retryFloor);
+                // 电梯卡住报警(自动重试前,HTTP上报平台):完整自定义内容
+                int finalTarget = routePhase != RoutePhase.NONE ? routeTargetFloor : target;
+                String alarmContent = finalTarget != target
+                        ? "检测到电梯卡在" + rawFloor + "层,目标" + finalTarget + "层(当前前往" + target + "层),正在自动处理"
+                        : "检测到电梯卡在" + rawFloor + "层,目标" + target + "层,正在自动处理";
+                stuckAlarmPending = true;
+                ElevatorAlarmReporter.report(ElevatorAlarmType.STUCK, alarmContent);
+            }
         }
     }
 
     /**
-     * 重试状态机:处理中转楼层到达、目标楼层返回、以及重试过程中的再次卡住。
+     * 重试状态机:处理中转楼层到达、起点层返回、目标楼层返回、以及重试过程中的再次卡住。
      * <p>
      * 重试期间广播保持电梯原始状态(运动中),不注入异常状态:
      * 机器人端收到异常状态会触发软件急停,运动状态下只是继续等待到达。
      */
     private void handleRetry(ElevatorResult result, int target) {
-        // 外部新选层指令(机器人目标变了):即使楼层恰好等于中转楼层也能检测到,立即放弃重试
-        if (ElevatorConnector.getInstance().consumeExternalFloorOverride()) {
-            log.info("[电梯卡住恢复] 外部新选层指令(target={}),放弃重试", target);
-            resetRetryState();
-            return;
-        }
-
-        // 用户手动发了新的选层指令:放弃重试
+        // 目标段被外部改变(正常由 onExternalSelectFloor 同步处理,这里兜底):放弃重试与方向校准
         if ((retryState == RetryState.RETRY_MOVING && target != retryFloorValue)
+                || (retryState == RetryState.RETRY_TO_APPROACH && target != retryApproachFloor)
                 || (retryState == RetryState.RETRY_RETURNING && target != retryTargetFloor)) {
-            log.info("[电梯卡住恢复] 检测到新选层指令(target={}),放弃重试", target);
-            resetRetryState();
+            log.info("[方向校准] 检测到目标变化(target={}),终止重试", target);
+            resetRetryStateLocked();
+            resetRouteLocked();
+            stuckAlarmPending = false;
             return;
         }
 
@@ -251,77 +302,331 @@ public class ElevatorResultHandler {
         switch (retryState) {
             case RETRY_MOVING:
                 if (result.isLeveling() && result.getFloor() == retryFloorValue) {
-                    log.info("[电梯卡住恢复] 到达中转楼层{},重新发送目标楼层{}", retryFloorValue, retryTargetFloor);
+                    onRetryDetourArrivedLocked();
+                } else if (stuckAgain || timeout) {
+                    onRetryFailedLocked(rawFloor, true);
+                }
+                break;
+
+            case RETRY_TO_APPROACH:
+                if (result.isLeveling() && result.getFloor() == retryApproachFloor) {
+                    log.info("[电梯卡住恢复] 到达起点层{},重新发送目标楼层{}", retryApproachFloor, retryTargetFloor);
                     retryStartTime = now;
                     lastFloorChangeMs = now;
                     retryState = RetryState.RETRY_RETURNING;
                     ElevatorConnector.getInstance().setSelectFloorForRetry(retryTargetFloor);
                 } else if (stuckAgain || timeout) {
-                    retryAttemptCount++;
-                    if (retryAttemptCount > MAX_RETRY_ATTEMPTS) {
-                        // 超过最大重试次数:直接发送目标楼层做最后尝试
-                        log.warn("[电梯卡住恢复] 中转楼层重试{}次仍卡住,直接发送目标楼层{}做最后尝试",
-                                MAX_RETRY_ATTEMPTS, retryTargetFloor);
-                        retryStartTime = now;
-                        lastFloorChangeMs = now;
-                        retryState = RetryState.RETRY_RETURNING;
-                        ElevatorConnector.getInstance().setSelectFloorForRetry(retryTargetFloor);
-                    } else {
-                        // 换一个中转楼层重试(排除上次失败的)
-                        int newRetryFloor = pickRetryFloor(rawFloor, retryTargetFloor, lastTriedRetryFloor);
-                        log.warn("[电梯卡住恢复] 中转{}{},第{}/{}次重试:楼层{}→新中转{}→目标{}",
-                                retryFloorValue, stuckAgain ? "再次卡住" : "超时",
-                                retryAttemptCount, MAX_RETRY_ATTEMPTS, rawFloor, newRetryFloor, retryTargetFloor);
-                        lastTriedRetryFloor = retryFloorValue;
-                        retryFloorValue = newRetryFloor;
-                        retryStartTime = now;
-                        lastFloorChangeMs = now;
-                        ElevatorConnector.getInstance().setSelectFloorForRetry(newRetryFloor);
-                    }
+                    onRetryFailedLocked(rawFloor, true);
                 }
                 break;
 
             case RETRY_RETURNING:
                 if (result.isLeveling() && result.getFloor() == retryTargetFloor) {
-                    log.info("[电梯卡住恢复] 到达目标楼层{},重试成功", retryTargetFloor);
-                    ElevatorConnector.getInstance().clearTargetFloor();
-                    // 电梯卡住恢复报警(重试成功,HTTP上报平台):完整自定义内容
-                    ElevatorAlarmReporter.report(ElevatorAlarmType.RECOVERED,
-                            "检测到电梯已恢复,到达目标" + retryTargetFloor + "层");
-                    resetRetryState();
+                    onRetrySucceededLocked();
                 } else if (stuckAgain || timeout) {
-                    retryAttemptCount++;
-                    if (retryAttemptCount > MAX_RETRY_ATTEMPTS) {
-                        log.warn("[电梯卡住恢复] 目标楼层{}重试{}次仍卡住,放弃重试,记录日志不再上报报警",
-                                retryTargetFloor, MAX_RETRY_ATTEMPTS);
-                        resetRetryState();
-                    } else {
-                        // 返回目标楼层又卡住:重新跨楼层
-                        int newRetryFloor = pickRetryFloor(rawFloor, retryTargetFloor, lastTriedRetryFloor);
-                        log.warn("[电梯卡住恢复] 返回目标{}{},第{}/{}次跨楼层:楼层{}→新中转{}→目标{}",
-                                retryTargetFloor, stuckAgain ? "再次卡住" : "超时",
-                                retryAttemptCount, MAX_RETRY_ATTEMPTS, rawFloor, newRetryFloor, retryTargetFloor);
-                        lastTriedRetryFloor = retryFloorValue;
-                        retryFloorValue = newRetryFloor;
-                        retryStartTime = now;
-                        lastFloorChangeMs = now;
-                        retryState = RetryState.RETRY_MOVING;
-                        ElevatorConnector.getInstance().setSelectFloorForRetry(newRetryFloor);
-                    }
+                    onRetryFailedLocked(rawFloor, false);
                 }
+                break;
+
+            default:
                 break;
         }
     }
 
-    private void resetRetryState() {
+    /**
+     * 重试中转楼层到达:最后一段要回到目标层的,先回方向校准起点层,再发目标层。
+     * 调用方必须持有 routeLock。
+     */
+    private void onRetryDetourArrivedLocked() {
+        long now = System.currentTimeMillis();
+        retryStartTime = now;
+        lastFloorChangeMs = now;
+        if (retryViaApproach && retryFloorValue != retryApproachFloor) {
+            log.info("[电梯卡住恢复] 到达中转楼层{},先返回起点层{},再发送目标楼层{}",
+                    retryFloorValue, retryApproachFloor, retryTargetFloor);
+            retryState = RetryState.RETRY_TO_APPROACH;
+            ElevatorConnector.getInstance().setSelectFloorForRetry(retryApproachFloor);
+        } else {
+            log.info("[电梯卡住恢复] 到达中转楼层{},重新发送目标楼层{}", retryFloorValue, retryTargetFloor);
+            retryState = RetryState.RETRY_RETURNING;
+            ElevatorConnector.getInstance().setSelectFloorForRetry(retryTargetFloor);
+        }
+    }
+
+    /**
+     * 重试成功到达目标楼层。调用方必须持有 routeLock。
+     */
+    private void onRetrySucceededLocked() {
+        log.info("[电梯卡住恢复] 到达重试目标楼层{},重试成功", retryTargetFloor);
+        int reachedFloor = retryTargetFloor;
+        boolean isFinalTarget = routePhase == RoutePhase.NONE || routeTargetFloor == reachedFloor;
+        ElevatorConnector.getInstance().clearTargetFloor();
+        resetRetryStateLocked();
+        // 方向校准任务如果还在,目标已到达,直接完成任务,避免下一帧再次发指令
+        if (routePhase != RoutePhase.NONE && routeTargetFloor == reachedFloor) {
+            log.info("[方向校准] 重试后到达目标层{}层,任务完成", reachedFloor);
+            resetRouteLocked();
+        }
+        // 只有最终目标到达才上报恢复报警;若只是恢复到起点层,等真正到达目标层再报
+        if (isFinalTarget) {
+            reportRecoveredIfPendingLocked(reachedFloor);
+        }
+    }
+
+    /** 已上报过卡住报警时,最终到达目标层后上报恢复报警。调用方必须持有 routeLock。 */
+    private void reportRecoveredIfPendingLocked(int reachedFloor) {
+        if (!stuckAlarmPending) return;
+        stuckAlarmPending = false;
+        // 电梯卡住恢复报警(重试成功,HTTP上报平台):完整自定义内容
+        ElevatorAlarmReporter.report(ElevatorAlarmType.RECOVERED,
+                "检测到电梯已恢复,到达目标" + reachedFloor + "层");
+    }
+
+    /**
+     * 重试阶段卡住/超时处理:尝试新的中转楼层;超过最大次数后做最后一次尝试或放弃。
+     * 调用方必须持有 routeLock。
+     *
+     * @param canFinalAttempt true=超过次数后直接发目标楼层做最后尝试; false=直接放弃
+     */
+    private void onRetryFailedLocked(int rawFloor, boolean canFinalAttempt) {
+        retryAttemptCount++;
+        long now = System.currentTimeMillis();
+        if (retryAttemptCount > MAX_RETRY_ATTEMPTS) {
+            if (canFinalAttempt) {
+                // 超过最大重试次数:直接发送目标楼层做最后尝试(此时不再强求方向校准)
+                log.warn("[电梯卡住恢复] 中转楼层重试{}次仍卡住,直接发送目标楼层{}做最后尝试",
+                        MAX_RETRY_ATTEMPTS, retryTargetFloor);
+                retryStartTime = now;
+                lastFloorChangeMs = now;
+                retryState = RetryState.RETRY_RETURNING;
+                ElevatorConnector.getInstance().setSelectFloorForRetry(retryTargetFloor);
+            } else {
+                log.warn("[电梯卡住恢复] 目标楼层{}重试{}次仍卡住,放弃重试,记录日志不再上报报警",
+                        retryTargetFloor, MAX_RETRY_ATTEMPTS);
+                resetRetryStateLocked();
+                if (routePhase != RoutePhase.NONE) {
+                    log.warn("[方向校准] 重试放弃,终止任务(目标{}层)", routeTargetFloor);
+                    resetRouteLocked();
+                }
+                stuckAlarmPending = false;
+            }
+            return;
+        }
+
+        // 换一个中转楼层重试(排除上次失败的)
+        int newRetryFloor = pickRetryFloor(rawFloor, retryTargetFloor, lastTriedRetryFloor);
+        log.warn("[电梯卡住恢复] 第{}/{}次重试:楼层{}→新中转{}{}→目标{}",
+                retryAttemptCount, MAX_RETRY_ATTEMPTS, rawFloor, newRetryFloor,
+                retryViaApproach ? "→起点" + retryApproachFloor : "", retryTargetFloor);
+        lastTriedRetryFloor = retryFloorValue;
+        retryFloorValue = newRetryFloor;
+        retryStartTime = now;
+        lastFloorChangeMs = now;
+        retryState = RetryState.RETRY_MOVING;
+        ElevatorConnector.getInstance().setSelectFloorForRetry(newRetryFloor);
+    }
+
+    /**
+     * 清空重试状态(不改变方向校准任务)。调用方必须持有 routeLock。
+     */
+    private void resetRetryStateLocked() {
         retryState = RetryState.NORMAL;
         retryFloorValue = 0;
         retryTargetFloor = 0;
         retryStartTime = 0;
         retryAttemptCount = 0;
         lastTriedRetryFloor = 0;
-        // 解除重试锁,恢复机器人的选层指令通道
-        ElevatorConnector.getInstance().setRetryLocked(false, 0);
+        retryViaApproach = false;
+        retryApproachFloor = 0;
+    }
+
+    // ==================== 方向校准(固定起点层) ====================
+
+    /**
+     * 外部选层(机器人/平台通过MQTT调用),由 ElevatorConnector.setSelectFloor 转发。
+     * 同一目标执行中:机器人约3秒重发一次,这里只重发当前执行段,不重新开始任务;
+     * 不同目标:终止旧任务和重试,按新目标重新计算起点层。
+     *
+     * @return false 表示当前无法发送指令(未连接)
+     */
+    public boolean onExternalSelectFloor(int floor) {
+        synchronized (routeLock) {
+            if (routePhase != RoutePhase.NONE) {
+                if (floor == routeTargetFloor) {
+                    int leg = currentLegFloorLocked();
+                    boolean sent = ElevatorConnector.getInstance().setSelectFloorForRetry(leg);
+                    long now = System.currentTimeMillis();
+                    if (now - lastRepeatSelectLogMs >= 10_000L) {
+                        lastRepeatSelectLogMs = now;
+                        log.info("[方向校准] 目标{}层执行中(阶段{}),重复选层,重发当前段{}层", floor, routePhase, leg);
+                    }
+                    return sent;
+                }
+                log.info("[方向校准] 收到新选层目标{}层,终止旧任务(旧目标{}层,阶段{})", floor, routeTargetFloor, routePhase);
+                resetRetryStateLocked();
+                resetRouteLocked();
+                stuckAlarmPending = false;
+            } else if (retryState != RetryState.NORMAL) {
+                // 理论上重试不会脱离方向校准任务,兜底清理,避免残留
+                resetRetryStateLocked();
+                ElevatorConnector.getInstance().clearTargetFloor();
+                stuckAlarmPending = false;
+            }
+            return startRouteLocked(floor);
+        }
+    }
+
+    /**
+     * 启动方向校准任务:先到目标层的固定起点层,再从起点层前往目标层。
+     * 调用方必须持有 routeLock。
+     */
+    private boolean startRouteLocked(int targetFloor) {
+        int approachFloor = pickApproachFloor(targetFloor);
+        routeTargetFloor = targetFloor;
+        routeApproachFloor = approachFloor;
+        routeStartTimeNano = System.nanoTime();
+        lastFloorChangeMs = System.currentTimeMillis();
+
+        ElevatorResult latest = latestReceived;
+        if (latest != null && latest.isLeveling() && latest.getFloor() == targetFloor) {
+            // 已在目标层:不绕行、不屏蔽广播,保持旧行为直接发一次目标层指令
+            log.info("[方向校准] 目标{}层:电梯已在目标层,直接发送目标层指令", targetFloor);
+            boolean sent = ElevatorConnector.getInstance().setSelectFloorForRetry(targetFloor);
+            if (!sent) {
+                resetRouteLocked();
+                return false;
+            }
+            routePhase = RoutePhase.NONE;
+            routeTargetFloor = 0;
+            routeApproachFloor = 0;
+            ElevatorConnector.getInstance().clearTargetFloor();
+            reportRecoveredIfPendingLocked(targetFloor);
+            return true;
+        }
+
+        if (approachFloor <= 0 || approachFloor == targetFloor) {
+            routePhase = RoutePhase.TO_TARGET;
+            boolean sent = ElevatorConnector.getInstance().setSelectFloorForRetry(targetFloor);
+            if (!sent) {
+                resetRouteLocked();
+                return false;
+            }
+            log.info("[方向校准] 目标{}层:无可用起点层,直接发送目标层", targetFloor);
+            return true;
+        }
+
+        if (latest != null && latest.isLeveling() && latest.getFloor() == approachFloor) {
+            routePhase = RoutePhase.TO_TARGET;
+            boolean sent = ElevatorConnector.getInstance().setSelectFloorForRetry(targetFloor);
+            if (!sent) {
+                resetRouteLocked();
+                return false;
+            }
+            log.info("[方向校准] 目标{}层:已在起点层{}层,直接发送目标层", targetFloor, approachFloor);
+            return true;
+        }
+
+        routePhase = RoutePhase.TO_APPROACH;
+        boolean sent = ElevatorConnector.getInstance().setSelectFloorForRetry(approachFloor);
+        if (!sent) {
+            resetRouteLocked();
+            return false;
+        }
+        String currentFloor = latest != null && latest.isLeveling() ? String.valueOf(latest.getFloor()) : "未知";
+        log.info("[方向校准] 目标{}层:当前{}层,先前往起点层{}层", targetFloor, currentFloor, approachFloor);
+        return true;
+    }
+
+    /**
+     * 处理方向校准任务的帧:到达起点层后发目标层,到达目标层后结束任务。
+     * 调用方必须持有 routeLock。
+     */
+    private void handleRouteFrameLocked(ElevatorResult result) {
+        if (routePhase == RoutePhase.NONE) return;
+
+        // 任务启动前收到的旧帧不参与状态判断,避免旧平层帧把任务误判为已到达
+        if (result.getReceiveTimeNano() < routeStartTimeNano) {
+            return;
+        }
+
+        // 电梯已在目标层平层(含任务启动时恰好已在目标层):直接完成任务
+        if (result.isLeveling() && result.getFloor() == routeTargetFloor) {
+            int reachedFloor = routeTargetFloor;
+            log.info("[方向校准] 已到达目标层{}层,任务完成", reachedFloor);
+            resetRouteLocked();
+            reportRecoveredIfPendingLocked(reachedFloor);
+            return;
+        }
+
+        if (routePhase == RoutePhase.TO_APPROACH
+                && result.isLeveling() && result.getFloor() == routeApproachFloor) {
+            int targetFloor = routeTargetFloor;
+            routePhase = RoutePhase.TO_TARGET;
+            lastFloorChangeMs = System.currentTimeMillis();
+            boolean sent = ElevatorConnector.getInstance().setSelectFloorForRetry(targetFloor);
+            if (!sent) {
+                log.warn("[方向校准] 到达起点层{}层,但发送目标层{}层失败,终止任务", routeApproachFloor, targetFloor);
+                resetRouteLocked();
+            } else {
+                log.info("[方向校准] 已到达起点层{}层,发送目标层{}层", routeApproachFloor, targetFloor);
+            }
+        }
+    }
+
+    /**
+     * 选择目标层的起点层:
+     * - 目标层是最低可用层(一般是1层):取上方最近的可用层(一般是2层),最后一段下行;
+     * - 其他目标层:取下方最近的可用层,最后一段上行。
+     * 未使用楼层不在 Config.ELEVATOR_FLOORS 中,会自动跳过。
+     *
+     * @return 起点层;0 表示没有可用起点层(单层配置)
+     */
+    private int pickApproachFloor(int targetFloor) {
+        int minFloor = Integer.MAX_VALUE;
+        int nearestBelow = 0;
+        int nearestAbove = 0;
+        for (int f : Config.ELEVATOR_FLOORS) {
+            if (f < minFloor) minFloor = f;
+            if (f < targetFloor && f > nearestBelow) nearestBelow = f;
+            if (f > targetFloor && (nearestAbove == 0 || f < nearestAbove)) nearestAbove = f;
+        }
+        if (targetFloor == minFloor) return nearestAbove;
+        return nearestBelow;
+    }
+
+    /**
+     * 当前正在执行的楼层指令(方向校准阶段或重试阶段)。
+     * 调用方必须持有 routeLock。
+     */
+    private int currentLegFloorLocked() {
+        int leg = ElevatorConnector.getInstance().getTargetFloor();
+        if (leg > 0) return leg;
+        if (retryState == RetryState.RETRY_MOVING) return retryFloorValue;
+        if (retryState == RetryState.RETRY_TO_APPROACH) return retryApproachFloor;
+        if (retryState == RetryState.RETRY_RETURNING) return retryTargetFloor;
+        return routePhase == RoutePhase.TO_APPROACH ? routeApproachFloor : routeTargetFloor;
+    }
+
+    /** 终止方向校准任务并清空电梯当前段目标。调用方必须持有 routeLock。 */
+    private void resetRouteLocked() {
+        routePhase = RoutePhase.NONE;
+        routeTargetFloor = 0;
+        routeApproachFloor = 0;
+        routeStartTimeNano = 0;
+        ElevatorConnector.getInstance().clearTargetFloor();
+    }
+
+    /**
+     * 终止方向校准任务与重试状态(就地模式/断线时调用),避免恢复后残留旧目标。
+     */
+    public void resetRouteAndRetry(String reason) {
+        synchronized (routeLock) {
+            if (retryState == RetryState.NORMAL && routePhase == RoutePhase.NONE) return;
+            log.info("[方向校准] 终止任务(目标{}层,阶段{},重试{}):{}", routeTargetFloor, routePhase, retryState, reason);
+            resetRetryStateLocked();
+            resetRouteLocked();
+            stuckAlarmPending = false;
+        }
     }
 
     /**
