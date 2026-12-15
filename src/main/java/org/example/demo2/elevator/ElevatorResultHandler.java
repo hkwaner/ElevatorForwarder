@@ -83,6 +83,14 @@ public class ElevatorResultHandler {
     private volatile int routeTargetFloor = 0;
     /** 方向校准任务的起点楼层(先去这里,再去目标层) */
     private volatile int routeApproachFloor = 0;
+    /** 方向校准阶段无动作超时:电梯一直不动时,多久重发当前段指令(毫秒) */
+    private static final long ROUTE_NO_MOVE_TIMEOUT_MS = 15_000L;
+    /** 方向校准阶段无动作时最多重发当前段指令次数 */
+    private static final int ROUTE_MAX_RESEND = 3;
+    /** 当前方向校准段的计时起点(ms):电梯持续无动作超过阈值则重发 */
+    private volatile long routeStageStartMs = 0;
+    /** 当前方向校准段已重发次数 */
+    private volatile int routeResendCount = 0;
     /** 方向校准任务启动时间(纳秒),用于丢弃任务启动前收到的旧帧 */
     private volatile long routeStartTimeNano = 0;
     /** 重复选层日志上次打印时间(ms),相同内容限流10秒 */
@@ -432,6 +440,11 @@ public class ElevatorResultHandler {
         lastTriedRetryFloor = 0;
         retryViaApproach = false;
         retryApproachFloor = 0;
+        // 重试结束后已回到方向校准任务,给它一个新的无动作计时窗口
+        if (routePhase != RoutePhase.NONE) {
+            routeStageStartMs = System.currentTimeMillis();
+            routeResendCount = 0;
+        }
     }
 
     // ==================== 方向校准(固定起点层) ====================
@@ -479,6 +492,8 @@ public class ElevatorResultHandler {
         routeTargetFloor = targetFloor;
         routeApproachFloor = approachFloor;
         routeStartTimeNano = System.nanoTime();
+        routeStageStartMs = System.currentTimeMillis();
+        routeResendCount = 0;
         lastFloorChangeMs = System.currentTimeMillis();
 
         ElevatorResult latest = latestReceived;
@@ -493,6 +508,8 @@ public class ElevatorResultHandler {
             routePhase = RoutePhase.NONE;
             routeTargetFloor = 0;
             routeApproachFloor = 0;
+            routeStageStartMs = 0;
+            routeResendCount = 0;
             ElevatorConnector.getInstance().clearTargetFloor();
             reportRecoveredIfPendingLocked(targetFloor);
             return true;
@@ -556,6 +573,8 @@ public class ElevatorResultHandler {
                 && result.isLeveling() && result.getFloor() == routeApproachFloor) {
             int targetFloor = routeTargetFloor;
             routePhase = RoutePhase.TO_TARGET;
+            routeStageStartMs = System.currentTimeMillis();
+            routeResendCount = 0;
             lastFloorChangeMs = System.currentTimeMillis();
             boolean sent = ElevatorConnector.getInstance().setSelectFloorForRetry(targetFloor);
             if (!sent) {
@@ -564,6 +583,33 @@ public class ElevatorResultHandler {
             } else {
                 log.info("[方向校准] 已到达起点层{}层,发送目标层{}层", routeApproachFloor, targetFloor);
             }
+            return;
+        }
+
+        // 电梯在动:不在此处判无动作超时,运动中卡住由原有卡住检测/重试处理
+        long now = System.currentTimeMillis();
+        if (result.isMoving()) {
+            routeStageStartMs = now;
+            return;
+        }
+
+        // 电梯一直无动作:重发当前段指令;多次仍无动作则放弃方向校准,恢复真实状态广播
+        long noMoveMs = now - routeStageStartMs;
+        if (noMoveMs < ROUTE_NO_MOVE_TIMEOUT_MS) {
+            return;
+        }
+        int legFloor = routePhase == RoutePhase.TO_APPROACH ? routeApproachFloor : routeTargetFloor;
+        if (routeResendCount < ROUTE_MAX_RESEND) {
+            routeResendCount++;
+            routeStageStartMs = now;
+            boolean sent = ElevatorConnector.getInstance().setSelectFloorForRetry(legFloor);
+            log.warn("[方向校准] 目标{}层:当前段{}层已{}秒无动作,重发指令(第{}/{}次) sent:{}",
+                    routeTargetFloor, legFloor, noMoveMs / 1000, routeResendCount, ROUTE_MAX_RESEND, sent);
+        } else {
+            log.warn("[方向校准] 目标{}层:当前段{}层重发{}次仍无动作,放弃方向校准,恢复真实状态广播",
+                    routeTargetFloor, legFloor, ROUTE_MAX_RESEND);
+            resetRouteLocked();
+            stuckAlarmPending = false;
         }
     }
 
@@ -607,6 +653,8 @@ public class ElevatorResultHandler {
         routeTargetFloor = 0;
         routeApproachFloor = 0;
         routeStartTimeNano = 0;
+        routeStageStartMs = 0;
+        routeResendCount = 0;
         ElevatorConnector.getInstance().clearTargetFloor();
     }
 
