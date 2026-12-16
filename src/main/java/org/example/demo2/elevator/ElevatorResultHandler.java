@@ -181,6 +181,7 @@ public class ElevatorResultHandler {
 
     /**
      * 重试/方向校准期间的状态文案:只影响人看到的 status,isMoving/isLeveling 仍按原逻辑伪装。
+     * 格式:上行中/下行中/运动中/等待(当前层) + (校准/重试→目标层)
      * 返回 null 表示当前没有重试/方向校准任务,不需要覆盖。
      */
     private String buildMaskStatus(ElevatorResult result) {
@@ -188,55 +189,18 @@ public class ElevatorResultHandler {
             boolean retrying = retryState != RetryState.NORMAL;
             if (!retrying && routePhase == RoutePhase.NONE) return null;
 
-            String prefix;
-            String action;
-            int legFloor;
-            if (retrying) {
-                prefix = "重试:";
-                switch (retryState) {
-                    case RETRY_MOVING:
-                        action = "去中转";
-                        legFloor = retryFloorValue;
-                        break;
-                    case RETRY_TO_APPROACH:
-                        action = "回起点";
-                        legFloor = retryApproachFloor;
-                        break;
-                    case RETRY_RETURNING:
-                        action = "回目标";
-                        legFloor = retryTargetFloor;
-                        break;
-                    default:
-                        action = "去目标";
-                        legFloor = routeTargetFloor;
-                        break;
-                }
-            } else {
-                prefix = "校准:";
-                if (routePhase == RoutePhase.TO_APPROACH) {
-                    action = "去起点";
-                    legFloor = routeApproachFloor;
-                } else {
-                    action = "去目标";
-                    legFloor = routeTargetFloor;
-                }
-            }
+            String mode = retrying ? "重试" : "校准";
+            int target = retrying ? retryTargetFloor : routeTargetFloor;
+            String targetText = target > 0 ? target + "层" : "目标层";
+            String suffix = "(" + mode + "→" + targetText + ")";
 
-            if (legFloor <= 0) {
-                return prefix + (result.isMoving() ? "运动中" : "等待");
-            }
-
-            String leg = action + legFloor + "层";
-            if (result.isMovingUp()) return prefix + "上行" + leg;
-            if (result.isMovingDown()) return prefix + "下行" + leg;
-            if (result.isMoving()) return prefix + "正在" + leg;
+            if (result.isMovingUp()) return "上行中" + suffix;
+            if (result.isMovingDown()) return "下行中" + suffix;
+            if (result.isMoving()) return "运动中" + suffix;
 
             int floor = result.getRawFloor();
-            if (floor > 0) {
-                if (floor == legFloor) return prefix + floor + "层等待平层";
-                return prefix + floor + "层等待" + leg;
-            }
-            return prefix + "等待" + leg;
+            String floorText = floor > 0 ? floor + "层" : "";
+            return "等待(" + floorText + mode + "→" + targetText + ")";
         }
     }
 
