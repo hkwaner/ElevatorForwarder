@@ -121,6 +121,14 @@ public class ElevatorResult implements Serializable {
         return isMoving || isMovingUp || isMovingDown;//不知道会不会出现 比如 电梯不在运动中 但是 有电梯上行 所以保险点当三个都为false才表示电梯不在运动中
     }
 
+    public boolean isMovingUp() {
+        return isMovingUp;
+    }
+
+    public boolean isMovingDown() {
+        return isMovingDown;
+    }
+
     public String getStatus() {
         return status;
     }
