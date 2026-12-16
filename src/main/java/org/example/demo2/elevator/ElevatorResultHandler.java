@@ -84,7 +84,7 @@ public class ElevatorResultHandler {
     /** 方向校准任务的起点楼层(先去这里,再去目标层) */
     private volatile int routeApproachFloor = 0;
     /** 方向校准阶段无动作超时:电梯一直不动时,多久重发当前段指令(毫秒) */
-    private static final long ROUTE_NO_MOVE_TIMEOUT_MS = 15_000L;
+    private static final long ROUTE_NO_MOVE_TIMEOUT_MS = 10_000L;
     /** 方向校准阶段无动作时最多重发当前段指令次数 */
     private static final int ROUTE_MAX_RESEND = 3;
     /** 当前方向校准段的计时起点(ms):电梯持续无动作超过阈值则重发 */
