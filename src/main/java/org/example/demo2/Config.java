@@ -25,7 +25,7 @@ public class Config {
     public enum Site {
         // 最后参数 needOccupyConfirm: true=选层前须确认锁面板/占用完成(广拓/高新); false=公版梯无锁面板反馈,无独占异常即视为已占用(黎明化工)
         BEIJING_TS("北京测试模拟", "192.168.10.31", new int[]{1, 2, 3, 4, 5}, "tcp://192.168.10.94:1883", "http://192.168.10.94:8080", "FLADY-FB120005", true),
-        LIMING_HG("黎明化工", "127.0.0.1", new int[]{1, 2, 3, 4}, "tcp://127.0.0.1:1883", "http://127.0.0.1:8080", "FCICA-FB270018", false); // TODO 占位值,部署时按黎明化工现场修改
+        LIMING_HG("黎明化工", "127.0.0.1", new int[]{1, 2, 3, 4}, "tcp://127.0.0.1:1883", "http://127.0.0.1:8080", "FCICA-FB270019", false); // TODO 占位值,部署时按黎明化工现场修改
 
         private final String desc;
         private final String elevatorHost;
